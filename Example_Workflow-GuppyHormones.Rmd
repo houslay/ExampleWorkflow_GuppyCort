@@ -1,0 +1,458 @@
+---
+title: "Example workflow"
+author: "Tom Houslay"
+date: "2026-12-08"
+output: pdf_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+## Example workflow
+
+Here I will run through how I might approach analysis of a data set. The general workflow would be something like:
+
+1. Start by considering from my own knowledge, or discussion with the owner of the data:
+  - What is the question? i.e., what hypothesis is being tested?
+  - How was the data collected?
+    - Take me through the process
+    - What was measured and how?
+  - What are known / likely sources of variation in our variable of interest?
+    - Introduced by sampling design
+    - Known biology of the study organism
+  - Any other things I should know?
+    - For example, collinearity that might occur between predictor variables
+    - Missing data
+    - Potential for data entry errors
+2. Initial sketch of the likely model
+  - Response variable
+  - Main effects and interactions to be tested
+  - Covariates that should be included
+  - Random effects needed due to hierarchical structure of the data
+3. Start plotting!
+  - Plot the hypothesised relationship we are testing to see if there is a clear signal
+  - Investigate covariates and how these relate to the response variable
+  - Consider collinearity if necessary
+  - Investigate coverage at random effects levels, and whether random slopes might be required
+4. Update our 'model sketch' and make rough predictions. With all the above in mind, I should now have a decent understanding of the data and what I might expect from the model output.
+5. Fit initial model.
+6. Run diagnostic checks to see whether this produces a reasonable fit.
+7. Inspect model summary to see whether this corresponds to expectations.
+8. Perform simplification / significance testing where necessary.
+9. Generate figures using model predictions; also a table and some text describing the model and my interpretation of it.
+
+## Let's try it out!
+
+### Guppy hormone data
+
+#### What do we know?
+
+This is data collected during my postdoc at the University of Exeter, where I wanted to use a method of waterborne hormone sampling to test whether guppies habituated to a stressor. There is something of an issue with the experiment in that the act of catching the guppies and isolating them into beakers for sampling is itself a stressor: this is nice in that we don't have to do anything meaner to the guppies, but we also don't have a proper control. But the hypothesis is basically that waterborne cortisol levels should be elevated at the initial sampling, and reduced thereafter. This was partly a pilot study in which we were also very interested in whether guppies exhibited individual variation in (a) average levels of cortisol, and (b) habituation to a repeated stressor.
+
+Guppies were sampled 4 times, with 48 hours between sampling repeats. Each guppy is tagged for easy individual identification. Both sexes are included. There are two tanks in use, and all guppies from each tank are sampled repeatedly - sampling order has been recorded within each tank. Body length and mass are recorded for each guppy (based on a single measurement). Each tank contains 16 guppies, with approximately equal sex ratio.
+
+Waterborne cortisol is measured in nanograms, and previous research suggests that it should be log-transformed for analysis. Log cortisol is likely to have a relationship with both sex and body mass. Female guppies are significantly larger and heavier than males.
+
+#### Sketching out the model
+
+Based on the above, I can think about my model structure:
+
+- Response variable: log Cort (ng)
+- Predictor of interest: Replicate
+- Required covariates:
+  - Sex
+  - Body mass
+  - Sampling order
+  - Tank? I am not interested in the coefficients, but there are only 2 levels
+- Interactions:
+  - Sex and body mass
+  - Sex and replicate?
+- Random effects
+  - Random slope of replicate on individual ID
+  
+Are there any issues to consider?
+
+- Tank as fixed or random, and how to model this
+- Centering continuous predictors might be worthwhile because I am considering an interaction effect, and I want to know something about the random slopes
+- I may have to be careful when it comes to centering body mass for males and females, given there is strong sexual dimorphism. This could affect model interpretation.
+  
+#### Let's plot the data!
+  
+
+```{r load_libs, message = FALSE}
+
+library(tidyverse)
+
+library(glmmTMB)
+
+library(performance)
+
+library(patchwork)
+
+```
+
+
+```{r , message = FALSE}
+
+df_guppy_hormones <- read_csv("Houslayetal_GCE_2019.csv")
+
+```
+
+Let's plot our initial idea of the model:
+
+```{r}
+
+ggplot(df_guppy_hormones, aes(x = Replicate,
+                              y = log(Cort_ng))) +
+         geom_point() 
+
+```
+
+Interesting - the first replicate definitely appears elevated relative to the second and third, but the final replicate seems to go back up again. This suggests that -- unfortunately for us -- a simple linear model might not work exactly as we might have hoped! We can check that by using `ggplot`'s built-in function to visualise a very simple linear regression over the full data set:
+
+```{r}
+
+ggplot(df_guppy_hormones, aes(x = Replicate,
+                              y = log(Cort_ng))) +
+         geom_point(alpha = 0.7) +
+  geom_smooth(method = lm)
+
+```
+
+There's certainly some kind of non-linearity here -- you can see that the line seems to be lower than the mean at the first repeat, and above the mean at the second. How should we deal with this?
+
+Fitting a curve over 4 repeats is probably not ideal. In fact, that we only have 4 discrete values for our main predictor could actually help here -- what if we modelled replicate as a categorical effect?
+
+```{r}
+
+ggplot(df_guppy_hormones, aes(x = factor(Replicate),
+                              y = log(Cort_ng))) +
+         geom_boxplot() 
+
+```
+
+Okay -- that looks more like it. Something to bear in mind when we sketch out the model!
+
+Furthermore, it looks like variation might increase over replicates. However, let's remember the sleepstudy data (with the 'fanning out' of individual slopes), so we don't have to worry too much about that right now.
+
+Let's take a quick look at those individual slopes to see how they map to the data:
+
+```{r}
+
+ggplot(df_guppy_hormones, aes(x = Replicate,
+                              y = log(Cort_ng))) +
+         geom_point() +
+  geom_line(aes(group = ID))
+
+```
+It certainly looks like we have individual variation in intercept, and potentially slope too.
+
+Now let's have a look at our covariates to see what's going on.
+
+First, how does Sex line up with repeated measures:
+
+```{r}
+
+ggplot(df_guppy_hormones, aes(x = factor(Replicate),
+                              y = log(Cort_ng),
+                              colour = factor(SexM))) +
+         geom_boxplot(position = position_dodge()) 
+
+```
+
+This suggests males produce lower levels of log Cortisol relative to females, but it appears the pattern of change is conserved across the sexes.
+
+Now let's check out that sex difference in body mass:
+
+```{r}
+
+ggplot(df_guppy_hormones, aes(x = factor(SexM),
+                              y = Mass)) +
+         geom_boxplot() 
+
+```
+
+Pretty striking! How does that look against our response variable?
+
+```{r}
+
+ggplot(df_guppy_hormones, aes(x = Mass,
+                              y = log(Cort_ng))) +
+         geom_point() +
+  facet_wrap(~SexM)
+
+```
+
+There is perhaps not a particularly distinct pattern here.
+
+Finally, let's look at sampling order and tank:
+
+```{r}
+
+ggplot(df_guppy_hormones, aes(x = SampleOrder,
+                              y = log(Cort_ng))) +
+         geom_point() 
+
+```
+
+```{r}
+
+ggplot(df_guppy_hormones, aes(x = Tank,
+                              y = log(Cort_ng))) +
+         geom_point() 
+
+```
+
+Neither of these seems to be having an effect, but we should still keep them in our model unless there is a specific reason not to.
+
+One final thing I want to check is whether variation seems roughly equivalent across males and females, or if this is something we might need to keep an eye on:
+
+```{r}
+
+ggplot(df_guppy_hormones, aes(x = log(Cort_ng),
+                              fill = factor(SexM))) +
+         geom_density(alpha = 0.3) 
+
+```
+
+This actually looks okay -- can see a shift that suggest an overall mean difference, but the variance looks roughly similar.
+
+#### Updating our model sketch
+
+Things look broadly good, but we need to take care of how we think about sex and body mass given the strong sexual dimorphism.
+
+Let's illustrate the issue with a couple of plots.
+
+Let's say we just looked at body mass. Here it appears log Cortisol is strongly positively correlated with mass:
+
+
+```{r}
+
+ggplot(df_guppy_hormones, aes(x = Mass,
+                              y = log(Cort_ng))) +
+  geom_point() +
+  geom_smooth(method = lm)
+
+```
+
+However, if we plot the regression slopes separately for males and females, there is actually not much evidence for an effect of mass -- rather, it appears there is an average sex difference that is somewhat independent of mass. Pretty interesting! But we need to make sure the model captures this.
+
+```{r}
+
+ggplot(df_guppy_hormones, aes(x = Mass,
+                              y = log(Cort_ng),
+                              colour = factor(SexM))) +
+  geom_point() +
+  geom_smooth(method = lm)
+
+```
+
+We can visualise some different approaches to dealing with this potential effect of sexual dimorphism.
+
+```{r vis_cen, message=FALSE}
+
+gg_raw <- ggplot(df_guppy_hormones, aes(x = Mass,
+                              y = log(Cort_ng),
+                              colour = factor(SexM))) +
+  geom_point() +
+  geom_smooth(method = lm) +
+  xlab("Mass (g)")
+
+gg_cen <- df_guppy_hormones |> 
+  mutate(Mass_cen = Mass - mean(Mass)) |> 
+  ggplot(aes(x = Mass_cen,
+             y = log(Cort_ng),
+             colour = factor(SexM))) +
+  geom_point() +
+  geom_smooth(method = lm) +
+  xlab("Mass (g), mean-centered across all data")
+
+gg_sexcen <- df_guppy_hormones |> 
+  group_by(SexM) |> 
+  mutate(Mass_sexcen = Mass - mean(Mass)) |> 
+  ungroup() |> 
+  ggplot(aes(x = Mass_sexcen,
+             y = log(Cort_ng),
+             colour = factor(SexM))) +
+  geom_point() +
+  geom_smooth(method = lm) +
+  xlab("Mass (g), mean-centered by sex")
+
+gg_sexscl <- df_guppy_hormones |> 
+  group_by(SexM) |> 
+  mutate(Mass_sexscl = scale(Mass)) |> 
+  ungroup() |> 
+  ggplot(aes(x = Mass_sexscl,
+             y = log(Cort_ng),
+             colour = factor(SexM))) +
+  geom_point() +
+  geom_smooth(method = lm) +
+  xlab("Mass (g), mean-centered and scaled by sex")
+
+gg_raw + gg_cen + gg_sexcen + gg_sexscl + plot_layout(ncol = 2, guides = "collect") +
+  plot_annotation(title = "Dealing with mass",
+                  subtitle = "Raw, centered, centered and scaled")
+
+```
+
+Bear in mind that we are not particularly interested in the sex x mass interaction, but simply want to control for it; also that we ideally want the intercept to be something meaningful across our data set. It makes sense to use one of the sex-specific versions (on the bottom row), and the choice of which affects the units on the x axis so it really depends on how you want to interpret the slopes (if at all).
+
+_Now let's make a few new variables in our data frame to help with fitting our model._
+
+Here we will create a new categorical version of the replicate variable, for using in the fixed effects.
+
+However, for the random effects we want to allow individual variation in both intercept and the effect of replicate. We can't fit a separate random effect of individual for every factor level though, as we only have one observation per replicate per individual. So what do we do? Here we can be a bit sneaky, and still fit the random slope for replicate even though the main fixed effect is categorical! This allows linear slope variation around the non-linear main effects. Pretty cool! We also centre the replicate term for easier interpretation of the random effects.
+
+We will centre the sampling order term. And finally, we center mass -- but we do it in a sex-specific way, else the mean mass is not particularly meaningful for either sex.
+
+
+```{r}
+
+df_guppy_hormones <- df_guppy_hormones |> 
+  mutate(Replicate_fac = factor(Replicate), # Categorical variable
+         Replicate_cen = Replicate - 2.5, # 2.5 is the midpoint between 1:4
+         SampleOrder_cen = scale(SampleOrder, scale = FALSE)) |> # Centering sample order
+  group_by(SexM) |> 
+  mutate(Mass_censex = Mass - mean(Mass)) |> # Sex-specific centering of mass
+  ungroup()
+
+```
+
+Now we can fit our model.
+
+My expectation for the output is:
+
+- An effect of Replicate, and in particular that the second and third repeats of the sampling protocol have lower log Cort values than the first
+- An effect of sex, where males have lower log Cort than do females
+- I think it is unlikely that the sex x replicate interaction is significant, but it is a good idea to check this
+- Some variation in both intercepts and slopes at the individual level; I also expect from the plots that the correlation between intercepts and slopes will be positive.
+
+Let's go and fit it now:
+
+```{r}
+
+tmb_guppy <- glmmTMB(log(Cort_ng) ~ Replicate_fac*SexM + 
+                     Tank +
+                     SampleOrder_cen +
+                     Mass_censex +
+                     SexM:Mass_censex +
+                     (1 + Replicate_cen|ID), 
+                   data = df_guppy_hormones)
+
+
+```
+
+Diagnostic plots:
+
+```{r , eval=FALSE}
+
+check_model(tmb_guppy)
+
+```
+
+Okay! The model seems to fit pretty well from looking at the diagnostics. 
+
+
+```{r}
+
+summary(tmb_guppy)
+
+```
+This roughly corresponds to expectations - sex and replicate appear to have strong effects, but the interaction does little. Let's remove the interaction and check that this does little to the fit:
+
+```{r}
+
+tmb_guppy_testint <- glmmTMB(log(Cort_ng) ~ Replicate_fac + SexM + 
+                     Tank +
+                     SampleOrder_cen +
+                     Mass_censex +
+                     SexM:Mass_censex +
+                     (1 + Replicate_cen|ID), 
+                   data = df_guppy_hormones)
+
+anova(tmb_guppy, tmb_guppy_testint)
+
+```
+As expected, this doesn't explain much variation in the data. We should now check the overall effect of `Replicate_fac` -- while we can see some p-values in the model summary, remember we want to test the overall effect of this variable:
+
+```{r}
+
+tmb_guppy_testrep <- glmmTMB(log(Cort_ng) ~ SexM + 
+                     Tank +
+                     SampleOrder_cen +
+                     Mass_censex +
+                     SexM:Mass_censex +
+                     (1 + Replicate_cen|ID), 
+                   data = df_guppy_hormones)
+
+anova(tmb_guppy_testint, tmb_guppy_testrep)
+
+```
+
+You'll notice we get a convergence warning here, likely driven (at least in part) by removing that important variable. If you look at the model summary, you will see that the intercept-slope correlation in the random effects is now 1. Our LRT is still valid though, and we know that we need `Replicate_fac` in the model.
+
+Our 'final model' is `tmb_guppy_testint`, but let's just check the diagnostics and model summary to make sure it looks okay before we accept it and move to the next stage.
+
+```{r final_model_check, eval=FALSE}
+
+check_model(tmb_guppy_testint)
+
+summary(tmb_guppy_testint)
+
+```
+
+What do you think about this?
+
+One final thing you might consider is whether you use a package such as `emmeans` to do pairwise tests of sample repeat combinations. However, here we are really concerned with (i) there being an overall effect of repeated sampling, and (ii) that the first sampling event produces a higher level of log-transformed Cortisol relative to subsequent events (consistent with an effect of habituation).
+
+
+#### Plotting predicted values
+
+Now we can go ahead and make a nice plot! At this point let's just focus on fixed effects, so we'll predict using the range of values for `Replicate_fac` and `SexM`. We will use mean values for other effects, and for `Tank` we can just pick one tank arbitrarily.
+
+Here's one potential version to display the model predictions alongside the raw data, and using lines to join each individual's observations to somewhat highlight the repeated measures component of the sampling:
+
+```{r}
+
+
+df_guppy_pred <- df_guppy_hormones |> 
+  tidyr::expand(Replicate_fac,
+                SexM,
+                SampleOrder_cen = 0,
+                Mass_censex = 0,
+                Tank = "A")
+
+
+df_guppy_pred <- df_guppy_pred |> 
+  bind_cols(predict(tmb_guppy, 
+                       newdata = df_guppy_pred, 
+                       re.form = NA,
+                       se.fit = TRUE)) 
+
+
+ggplot(df_guppy_pred, aes(x = as.numeric(Replicate_fac), 
+                          y = fit,
+                          colour = factor(SexM))) +
+  geom_line(data = df_guppy_hormones,
+            (aes(group = ID,
+                 y = log(Cort_ng))),
+            alpha = 0.1) +
+  geom_point(data = df_guppy_hormones,
+            (aes(y = log(Cort_ng))),
+            alpha = 0.15) +
+  geom_line(linewidth = 1) +
+  geom_pointrange(aes(ymin = fit - (1.96*se.fit),
+                      ymax = fit + 1.96*se.fit)) +
+  
+  scale_colour_discrete(name = "Sex",
+                        labels = c("Female", "Male")) + 
+  labs(x = "Stressor repeat",
+       y = "Cortisol (log ng)") +
+  ylim(6,10) +
+  theme_classic(base_size = 18)
+
+
+```
+
+
